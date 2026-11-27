@@ -1,0 +1,10 @@
+cookies.txt
+downloads/
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+build_assets/
+*.spec
+web_src/
