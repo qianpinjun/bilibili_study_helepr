@@ -642,14 +642,51 @@ class AppState:
 
 
 def make_handler(app_state: AppState, index_html_path: Path):
+    ALLOWED_ORIGINS = {
+        "https://bilifetch.checkriver.com",
+        "https://qianpinjun.github.io",
+    }
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
             # Keep terminal output quiet and clean
             return
 
+        def _allowed_origin(self) -> str | None:
+            origin = (self.headers.get("Origin") or "").strip()
+            if not origin:
+                return None
+            if origin in ALLOWED_ORIGINS:
+                return origin
+            parsed = urllib.parse.urlparse(origin)
+            if parsed.hostname in ("127.0.0.1", "localhost"):
+                return origin
+            return None
+
+        def _send_cors_headers(self) -> None:
+            origin = self._allowed_origin()
+            if origin:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+
+        def do_OPTIONS(self) -> None:
+            origin = self._allowed_origin()
+            if not origin:
+                self.send_response(HTTPStatus.FORBIDDEN)
+                self.end_headers()
+                return
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._send_cors_headers()
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Access-Token")
+            self.send_header("Access-Control-Max-Age", "600")
+            self.end_headers()
+
         def _send_json(self, obj: dict, status: int = 200) -> None:
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
+            self._send_cors_headers()
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
@@ -667,8 +704,7 @@ def make_handler(app_state: AppState, index_html_path: Path):
             origin = self.headers.get("Origin")
             if not origin:
                 return True
-            parsed = urllib.parse.urlparse(origin)
-            return parsed.hostname in ("127.0.0.1", "localhost")
+            return self._allowed_origin() is not None
 
         def _is_authorized(self, qs: dict[str, list[str]] | None = None) -> bool:
             token = (self.headers.get("X-Access-Token") or "").strip()
@@ -749,6 +785,7 @@ def make_handler(app_state: AppState, index_html_path: Path):
                         img_bytes = resp.read()
                         ctype = resp.headers.get("Content-Type") or "image/jpeg"
                     self.send_response(HTTPStatus.OK)
+                    self._send_cors_headers()
                     self.send_header("Content-Type", ctype)
                     self.send_header("Content-Length", str(len(img_bytes)))
                     self.send_header("Cache-Control", "public, max-age=3600")
@@ -776,6 +813,7 @@ def make_handler(app_state: AppState, index_html_path: Path):
                 size = fp.stat().st_size
                 encoded_name = urllib.parse.quote(fp.name)
                 self.send_response(HTTPStatus.OK)
+                self._send_cors_headers()
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{encoded_name}")
                 self.send_header("Content-Length", str(size))
