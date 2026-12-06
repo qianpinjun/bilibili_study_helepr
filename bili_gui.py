@@ -24,7 +24,9 @@ import json
 import os
 import queue
 import re
+import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -38,6 +40,11 @@ import customtkinter as ctk
 import qrcode
 import yt_dlp
 from PIL import Image, ImageDraw
+
+try:
+    import pystray  # type: ignore
+except Exception:
+    pystray = None
 
 
 URL_RE = re.compile(r"https?://[^\s<>\"'】）)\],，。；;]+", re.IGNORECASE)
@@ -575,40 +582,43 @@ def fetch_account_info(cookie_path: Path) -> tuple[str, bool] | None:
     return None
 
 
-def fetch_video_preview(url: str) -> dict | None:
-    """Fetch Bilibili video title, UP主, duration, parts count, and PIL cover thumbnail."""
+def fetch_video_preview(url: str, cookie_path: Path | None = None) -> dict | None:
+    """Fetch Bilibili video title, UP主, duration, parts count, and PIL cover thumbnail (412-safe via yt-dlp)."""
     target = url.strip()
+    if not target:
+        return None
     try:
-        # Resolve b23.tv short URLs first
-        if "b23.tv/" in target.lower():
-            req = urllib.request.Request(target, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                target = resp.geturl()
-
-        bv_m = BV_RE.search(target)
-        av_m = AV_RE.search(target)
-        if bv_m:
-            api_url = f"https://api.bilibili.com/x/web-interface/view?bvid={bv_m.group(1)}"
-        elif av_m:
-            api_url = f"https://api.bilibili.com/x/web-interface/view?aid={av_m.group(1)[2:]}"
-        else:
+        opts: dict = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "extract_flat": "in_playlist",
+            "skip_download": True,
+        }
+        if cookie_path and cookie_path.is_file():
+            opts["cookiefile"] = str(cookie_path)
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target, download=False)
+        if not isinstance(info, dict):
             return None
 
-        req = urllib.request.Request(
-            api_url,
-            headers={"User-Agent": USER_AGENT, "Referer": "https://www.bilibili.com/"},
+        entries = info.get("entries")
+        parts = len(entries) if isinstance(entries, list) and entries else int(info.get("playlist_count") or 1)
+        first_entry = entries[0] if (isinstance(entries, list) and entries and isinstance(entries[0], dict)) else None
+        title = info.get("title") or (first_entry.get("title") if first_entry else "") or ""
+        owner = (
+            info.get("uploader")
+            or info.get("channel")
+            or (first_entry.get("uploader") if first_entry else "")
+            or ""
         )
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-        if payload.get("code") != 0:
+        dur_sec = info.get("duration") or (first_entry.get("duration") if first_entry else 0) or 0
+        duration = format_duration(int(dur_sec)) if dur_sec else ""
+        pic_url = (info.get("thumbnail") or (first_entry.get("thumbnail") if first_entry else "") or "").replace(
+            "http://", "https://"
+        )
+        if not title:
             return None
-        d = payload.get("data") or {}
-
-        title = d.get("title") or ""
-        owner = (d.get("owner") or {}).get("name") or ""
-        duration = format_duration(d.get("duration") or 0)
-        parts = int(d.get("videos") or 1)
-        pic_url = (d.get("pic") or "").replace("http://", "https://")
 
         cover_img = None
         if pic_url:
@@ -628,7 +638,7 @@ def fetch_video_preview(url: str) -> dict | None:
             "title": title,
             "owner": owner,
             "duration": duration,
-            "parts": parts,
+            "parts": max(1, parts),
             "cover_img": cover_img,
         }
     except Exception:
@@ -1430,6 +1440,11 @@ class BiliHelperApp(ctk.CTk):
 
         self._build_ui()
         self.floating_popup = FloatingWatchPopup(self)
+        self._tray_icon = None
+        self._tray_notified = False
+        self._ipc_sock: socket.socket | None = None
+        self._ipc_stop = threading.Event()
+        self._ipc_path = self.data_dir / "ipc.json"
 
         self._apply_translations()
         self._refresh_account_status_async()
@@ -2284,11 +2299,11 @@ class BiliHelperApp(ctk.CTk):
         self.preview_thumb_lbl.configure(image=None, text="...")
         self.preview_frame.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 12))
 
-        def worker(target_url: str) -> None:
-            data = fetch_video_preview(target_url)
+        def worker(target_url: str, ck: Path | None) -> None:
+            data = fetch_video_preview(target_url, ck)
             self.msg_queue.put(("preview", target_url, data))
 
-        threading.Thread(target=worker, args=(first,), daemon=True).start()
+        threading.Thread(target=worker, args=(first, self.cookie_path), daemon=True).start()
 
     def _apply_preview(self, target_url: str, data: dict | None) -> None:
         if target_url != self._last_preview_url:
@@ -2645,6 +2660,12 @@ class BiliHelperApp(ctk.CTk):
                 elif kind == "account":
                     self.account_info = item[1]
                     self._render_account_label()
+                elif kind == "restore_main":
+                    self.restore_main_window()
+                elif kind == "show_mini":
+                    self._enter_mini_mode()
+                elif kind == "quit_app":
+                    self._quit_completely(force=bool(item[1]))
                 elif kind == "preview":
                     self._apply_preview(item[1], item[2])
                 elif kind == "grab_result":
@@ -2688,11 +2709,119 @@ class BiliHelperApp(ctk.CTk):
             pass
         self.after(100, self._poll_queue)
 
+    def start_background_services(self) -> None:
+        """Start System Tray icon & single-instance IPC listener (skipped in --self-test)."""
+        self._start_tray_icon()
+        self._start_ipc_listener()
+
+    def _start_tray_icon(self) -> None:
+        if pystray is None or self._tray_icon is not None:
+            return
+        try:
+            menu = pystray.Menu(
+                pystray.MenuItem(
+                    "Open / 打开主窗口",
+                    lambda _icon, _item: self.msg_queue.put(("restore_main", None)),
+                    default=True,
+                ),
+                pystray.MenuItem(
+                    "Mini Popup / 悬浮小窗",
+                    lambda _icon, _item: self.msg_queue.put(("show_mini", None)),
+                ),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem(
+                    "Quit / 彻底退出",
+                    lambda _icon, _item: self.msg_queue.put(("quit_app", False)),
+                ),
+            )
+            self._tray_icon = pystray.Icon(
+                "BilibiliVideoHelper",
+                make_little_tv_pil(64),
+                "Bilibili Video Helper / B站学习视频助手",
+                menu,
+            )
+            self._tray_icon.run_detached()
+        except Exception:
+            self._tray_icon = None
+
+    def _start_ipc_listener(self) -> None:
+        try:
+            nonce = secrets.token_hex(12)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+            sock.listen(4)
+            sock.settimeout(0.6)
+            self._ipc_sock = sock
+            self._ipc_path.write_text(
+                json.dumps({"port": port, "nonce": nonce, "pid": os.getpid()}),
+                encoding="utf-8",
+            )
+
+            def loop() -> None:
+                while not self._ipc_stop.is_set():
+                    try:
+                        conn, _addr = sock.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    try:
+                        data = conn.recv(256).decode("utf-8", errors="ignore").strip()
+                        conn.close()
+                        if data == f"SHOW {nonce}":
+                            self.msg_queue.put(("restore_main", None))
+                        elif data == f"QUIT {nonce}":
+                            self.msg_queue.put(("quit_app", True))
+                    except Exception:
+                        pass
+
+            threading.Thread(target=loop, daemon=True).start()
+        except Exception:
+            self._ipc_sock = None
+
     def _on_close(self) -> None:
-        if self.is_running:
+        """Clicking X hides the window and keeps the app alive in the background process & System Tray."""
+        self._save_current_settings()
+        self.withdraw()
+        if not self._tray_notified and self._tray_icon is not None:
+            self._tray_notified = True
+            try:
+                self._tray_icon.notify(
+                    "已最小化到系统托盘并在后台运行（右键托盘图标可彻底退出）。",
+                    "Bilibili Video Helper",
+                )
+            except Exception:
+                pass
+
+    def _quit_completely(self, force: bool = False) -> None:
+        """Truly terminate the background process (via tray Quit or installer upgrade)."""
+        if self.is_running and not force:
+            self.restore_main_window()
             if not messagebox.askyesno(self.t("exit_title"), self.t("exit_msg")):
                 return
             self.cancel_event.set()
+        elif self.is_running:
+            self.cancel_event.set()
+
+        self._ipc_stop.set()
+        if self._ipc_sock:
+            try:
+                self._ipc_sock.close()
+            except Exception:
+                pass
+        try:
+            if self._ipc_path.is_file():
+                self._ipc_path.unlink()
+        except Exception:
+            pass
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.stop()
+            except Exception:
+                pass
+            self._tray_icon = None
         if self._qr_dialog and self._qr_dialog.winfo_exists():
             self._qr_dialog._close()
         self._save_current_settings()
@@ -2701,6 +2830,38 @@ class BiliHelperApp(ctk.CTk):
         except Exception:
             pass
         self.destroy()
+
+
+def _send_ipc_command(cmd: str) -> bool:
+    """Send SHOW or QUIT to an already-running background instance via local IPC."""
+    ipc_file = get_user_data_dir() / "ipc.json"
+    if not ipc_file.is_file():
+        return False
+    try:
+        info = json.loads(ipc_file.read_text(encoding="utf-8"))
+        port = int(info["port"])
+        nonce = str(info["nonce"])
+        with socket.create_connection(("127.0.0.1", port), timeout=1.5) as s:
+            s.sendall(f"{cmd} {nonce}\n".encode("utf-8"))
+        return True
+    except Exception:
+        return False
+
+
+def _acquire_single_instance_mutex():
+    """Return mutex handle if this is the primary instance, or None if already running."""
+    if sys.platform != "win32":
+        return True
+    try:
+        ERROR_ALREADY_EXISTS = 183
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.CreateMutexW(None, False, "Local\\BilibiliStudyVideoHelper_SingleInstance")
+        if handle and kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)
+            return None
+        return handle
+    except Exception:
+        return True
 
 
 def _enable_windows_dpi_awareness() -> None:
@@ -2783,7 +2944,18 @@ def main() -> None:
         run_self_test()
         return
 
+    if "--quit" in sys.argv:
+        _send_ipc_command("QUIT")
+        return
+
+    mutex = _acquire_single_instance_mutex()
+    if mutex is None:
+        # Already running in background process — wake up existing window and exit!
+        _send_ipc_command("SHOW")
+        return
+
     app = BiliHelperApp()
+    app.start_background_services()
     app.mainloop()
 
 
