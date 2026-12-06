@@ -58,6 +58,10 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
 )
 
+# Platform-native fonts
+UI_FONT = "Segoe UI" if sys.platform == "win32" else ("Helvetica Neue" if sys.platform == "darwin" else "DejaVu Sans")
+MONO_FONT = "Consolas" if sys.platform == "win32" else ("Menlo" if sys.platform == "darwin" else "Monospace")
+
 # Bilibili Official-Inspired Palette
 BILI_PINK = "#FB7299"
 BILI_PINK_HOVER = "#E85B84"
@@ -430,6 +434,8 @@ def get_user_data_dir() -> Path:
     if sys.platform == "win32":
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         path = Path(base) / "BilibiliVideoHelper"
+    elif sys.platform == "darwin":
+        path = Path.home() / "Library" / "Application Support" / "BilibiliVideoHelper"
     else:
         path = Path.home() / ".config" / "BilibiliVideoHelper"
     path.mkdir(parents=True, exist_ok=True)
@@ -459,9 +465,17 @@ def find_icon_path() -> Path | None:
 
 
 def find_ffmpeg() -> str | None:
-    for path in (get_bundle_dir() / "ffmpeg.exe", get_app_dir() / "ffmpeg.exe"):
-        if path.is_file():
-            return str(path)
+    names = ("ffmpeg.exe",) if sys.platform == "win32" else ("ffmpeg", "ffmpeg.exe")
+    for base in (get_bundle_dir(), get_app_dir()):
+        for name in names:
+            path = base / name
+            if path.is_file():
+                if sys.platform != "win32":
+                    try:
+                        os.chmod(path, 0o755)
+                    except Exception:
+                        pass
+                return str(path)
     try:
         import imageio_ffmpeg  # type: ignore
 
@@ -714,6 +728,62 @@ def win32_get_foreground_bili_info() -> tuple[int, str, bool] | None:
         return None
 
 
+def get_clipboard_text() -> str | None:
+    """Thread-safe cross-platform clipboard reader (Win32 on Windows, pbpaste on macOS)."""
+    if sys.platform == "win32":
+        return win32_get_clipboard_text()
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(["pbpaste"], timeout=1.5)
+            return out.decode("utf-8", errors="ignore")
+        except Exception:
+            return None
+    return None
+
+
+def macos_get_foreground_bili_info() -> tuple[str, str] | None:
+    """
+    On macOS, detect if the frontmost browser (Chrome/Safari/Edge/Arc/Brave) is on a Bilibili video
+    and return (video_title, video_url) cleanly via AppleScript.
+    """
+    if sys.platform != "darwin":
+        return None
+    script = r'''
+    tell application "System Events"
+      set frontApp to name of first application process whose frontmost is true
+    end tell
+    if frontApp is in {"Google Chrome", "Microsoft Edge", "Arc", "Brave Browser"} then
+      tell application frontApp
+        if (count of windows) > 0 then
+          set t to title of active tab of front window
+          set u to URL of active tab of front window
+          return t & "\n" & u
+        end if
+      end tell
+    else if frontApp is "Safari" then
+      tell application "Safari"
+        if (count of windows) > 0 then
+          set t to name of current tab of front window
+          set u to URL of current tab of front window
+          return t & "\n" & u
+        end if
+      end tell
+    end if
+    '''
+    try:
+        out = subprocess.check_output(["osascript", "-e", script], stderr=subprocess.DEVNULL, timeout=1.5)
+        lines = out.decode("utf-8", errors="ignore").strip().splitlines()
+        if len(lines) >= 2:
+            raw_title, raw_url = lines[0].strip(), lines[1].strip()
+            if is_bilibili_url(raw_url):
+                marker = "_哔哩哔哩_bilibili"
+                clean_title = raw_title.split(marker)[0].strip() if marker in raw_title else raw_title
+                return clean_title or raw_url, raw_url
+    except Exception:
+        pass
+    return None
+
+
 def win32_get_clipboard_text() -> str | None:
     """Thread-safe Windows clipboard text reader."""
     if sys.platform != "win32":
@@ -927,7 +997,7 @@ class FloatingWatchPopup(ctk.CTkToplevel):
         self.tag_lbl = ctk.CTkLabel(
             top_row,
             text="",
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=11, weight="bold"),
             text_color=BILI_PINK,
             anchor="w",
             cursor="fleur",
@@ -952,7 +1022,7 @@ class FloatingWatchPopup(ctk.CTkToplevel):
         self.title_lbl = ctk.CTkLabel(
             self.card,
             text="",
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            font=ctk.CTkFont(family=UI_FONT, size=12),
             text_color=TEXT_PRIMARY,
             anchor="w",
             width=210,
@@ -971,7 +1041,7 @@ class FloatingWatchPopup(ctk.CTkToplevel):
             corner_radius=8,
             fg_color=BILI_PINK,
             hover_color=BILI_PINK_HOVER,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=12, weight="bold"),
             command=self._on_primary,
         )
         self.primary_btn.grid(row=0, column=0, sticky="ew", padx=(0, 6))
@@ -984,7 +1054,7 @@ class FloatingWatchPopup(ctk.CTkToplevel):
             corner_radius=8,
             fg_color=BILI_BLUE,
             hover_color=BILI_BLUE_HOVER,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=12, weight="bold"),
             command=self._on_open_main,
         )
         self.open_btn.grid(row=0, column=1)
@@ -1019,11 +1089,11 @@ class FloatingWatchPopup(ctk.CTkToplevel):
             y = max(16, sh - h - 72)
         self.geometry(f"{w}x{h}+{x}+{y}")
 
-    def show_watching(self, hwnd: int, video_title: str) -> None:
+    def show_watching(self, hwnd: int, video_title: str, direct_url: str | None = None) -> None:
         self.mode = "watching"
         self.current_hwnd = hwnd
         self.current_title = video_title
-        self.current_url = None
+        self.current_url = direct_url
         short = (video_title[:24] + "…") if len(video_title) > 25 else video_title
         self.tag_lbl.configure(text=self.app.t("float_watching_tag"), text_color=BILI_PINK)
         self.title_lbl.configure(text=short)
@@ -1073,10 +1143,15 @@ class FloatingWatchPopup(ctk.CTkToplevel):
             self.app.restore_main_window()
 
     def _on_primary(self) -> None:
-        if self.mode == "watching" and self.current_hwnd:
-            hwnd = self.current_hwnd
-            self.withdraw()
-            self.app.grab_from_browser_async(hwnd)
+        if self.mode == "watching":
+            if self.current_url:
+                url = self.current_url
+                self.withdraw()
+                self.app.receive_external_url(url, auto_start=False)
+            elif self.current_hwnd:
+                hwnd = self.current_hwnd
+                self.withdraw()
+                self.app.grab_from_browser_async(hwnd)
         elif self.mode == "clipboard" and self.current_url:
             url = self.current_url
             self.withdraw()
@@ -1133,14 +1208,14 @@ class QRLoginDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             container,
             text=t("qr_heading"),
-            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=15, weight="bold"),
             text_color=TEXT_PRIMARY,
         ).pack(pady=(18, 2), padx=16)
 
         ctk.CTkLabel(
             container,
             text=t("qr_sub"),
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family=UI_FONT, size=11),
             text_color=TEXT_MUTED,
             wraplength=290,
         ).pack(pady=(0, 14), padx=16)
@@ -1164,7 +1239,7 @@ class QRLoginDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             container,
             textvariable=self.status_var,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=12, weight="bold"),
             text_color=BILI_PINK,
             wraplength=290,
         ).pack(pady=(14, 12), padx=16)
@@ -1414,7 +1489,7 @@ class BiliHelperApp(ctk.CTk):
         # Watch-mode & clipboard state
         self.watch_popup_var = ctk.BooleanVar(value=self.settings.get("watch_popup", True))
         self.snoozed_browser_title: str | None = None
-        self._last_clipboard: str = win32_get_clipboard_text() or ""
+        self._last_clipboard: str = get_clipboard_text() or ""
         self._suppress_clip_until: float = 0.0
         self._in_mini_mode: bool = False
         self._qr_dialog: QRLoginDialog | None = None
@@ -1489,14 +1564,14 @@ class BiliHelperApp(ctk.CTk):
         self.title_lbl = ctk.CTkLabel(
             title_col,
             text="",
-            font=ctk.CTkFont(family="Segoe UI", size=19, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=19, weight="bold"),
             text_color=TEXT_PRIMARY,
         )
         self.title_lbl.pack(anchor="w")
         self.subtitle_lbl = ctk.CTkLabel(
             title_col,
             text="",
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family=UI_FONT, size=11),
             text_color=TEXT_MUTED,
         )
         self.subtitle_lbl.pack(anchor="w")
@@ -1515,7 +1590,7 @@ class BiliHelperApp(ctk.CTk):
             border_width=1,
             border_color=BILI_PINK,
             text_color=BILI_PINK,
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=11, weight="bold"),
             command=self._enter_mini_mode,
         )
         self.mini_btn.pack(side="left", padx=(0, 8))
@@ -1527,7 +1602,7 @@ class BiliHelperApp(ctk.CTk):
             height=30,
             selected_color=BILI_PINK,
             selected_hover_color=BILI_PINK_HOVER,
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=11, weight="bold"),
         )
         self.lang_seg.set(self.lang)
         self.lang_seg.pack(side="left", padx=(0, 6))
@@ -1567,14 +1642,14 @@ class BiliHelperApp(ctk.CTk):
             corner_radius=5,
             padx=6,
             pady=1,
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=10, weight="bold"),
         )
         # Packed/gridded dynamically when logged in
 
         self.acct_status_lbl = ctk.CTkLabel(
             acct_card,
             text="",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=12, weight="bold"),
             text_color=TEXT_PRIMARY,
             anchor="w",
         )
@@ -1590,7 +1665,7 @@ class BiliHelperApp(ctk.CTk):
             progress_color=BILI_PINK,
             switch_width=36,
             switch_height=18,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family=UI_FONT, size=11),
             command=self._on_watch_toggle,
         )
         self.watch_switch.pack(side="left", padx=(0, 10))
@@ -1603,7 +1678,7 @@ class BiliHelperApp(ctk.CTk):
             corner_radius=8,
             fg_color=BILI_BLUE,
             hover_color=BILI_BLUE_HOVER,
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=11, weight="bold"),
             command=self._open_qr_login,
         )
         self.qr_btn.pack(side="left", padx=(0, 6))
@@ -1617,7 +1692,7 @@ class BiliHelperApp(ctk.CTk):
             fg_color=SUBTLE_BTN,
             hover_color=SUBTLE_BTN_HOVER,
             text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family=UI_FONT, size=11),
             command=self._browse_cookie,
         )
         self.cookie_btn.pack(side="left", padx=(0, 6))
@@ -1631,7 +1706,7 @@ class BiliHelperApp(ctk.CTk):
             fg_color=SUBTLE_BTN,
             hover_color=SUBTLE_BTN_HOVER,
             text_color=TEXT_MUTED,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family=UI_FONT, size=11),
             command=self._logout,
             state="disabled",
         )
@@ -1655,7 +1730,7 @@ class BiliHelperApp(ctk.CTk):
         self.links_title_lbl = ctk.CTkLabel(
             links_top,
             text="",
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=13, weight="bold"),
             text_color=TEXT_PRIMARY,
         )
         self.links_title_lbl.grid(row=0, column=0, sticky="w")
@@ -1663,7 +1738,7 @@ class BiliHelperApp(ctk.CTk):
         self.links_count_lbl = ctk.CTkLabel(
             links_top,
             text="",
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=11, weight="bold"),
             text_color=TEXT_MUTED,
         )
         self.links_count_lbl.grid(row=0, column=1, padx=(0, 10))
@@ -1677,7 +1752,7 @@ class BiliHelperApp(ctk.CTk):
             fg_color=BILI_BLUE_SOFT,
             hover_color=SUBTLE_BTN_HOVER,
             text_color=BILI_BLUE,
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=11, weight="bold"),
             command=self._paste_url,
         )
         self.paste_btn.grid(row=0, column=2, padx=(0, 6))
@@ -1691,7 +1766,7 @@ class BiliHelperApp(ctk.CTk):
             fg_color=SUBTLE_BTN,
             hover_color=SUBTLE_BTN_HOVER,
             text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family=UI_FONT, size=11),
             command=self._clear_urls,
         )
         self.clear_btn.grid(row=0, column=3)
@@ -1702,7 +1777,7 @@ class BiliHelperApp(ctk.CTk):
             corner_radius=8,
             border_width=1,
             border_color=CARD_BORDER,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            font=ctk.CTkFont(family=UI_FONT, size=12),
             wrap="word",
         )
         self.url_box.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 10))
@@ -1724,7 +1799,7 @@ class BiliHelperApp(ctk.CTk):
         self.preview_title_lbl = ctk.CTkLabel(
             self.preview_frame,
             text="",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=12, weight="bold"),
             text_color=TEXT_PRIMARY,
             anchor="w",
             justify="left",
@@ -1743,14 +1818,14 @@ class BiliHelperApp(ctk.CTk):
             corner_radius=4,
             padx=5,
             pady=0,
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=10, weight="bold"),
         )
         self.up_badge.pack(side="left", padx=(0, 6))
 
         self.preview_owner_lbl = ctk.CTkLabel(
             meta_row,
             text="",
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family=UI_FONT, size=11),
             text_color=TEXT_MUTED,
         )
         self.preview_owner_lbl.pack(side="left", padx=(0, 10))
@@ -1763,7 +1838,7 @@ class BiliHelperApp(ctk.CTk):
             corner_radius=5,
             padx=7,
             pady=1,
-            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=10, weight="bold"),
         )
 
         # --- Card 2: Format & Bilibili Options ---
@@ -1780,7 +1855,7 @@ class BiliHelperApp(ctk.CTk):
         self.options_title_lbl = ctk.CTkLabel(
             opts_card,
             text="",
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=13, weight="bold"),
             text_color=TEXT_PRIMARY,
         )
         self.options_title_lbl.grid(row=0, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 6))
@@ -1788,7 +1863,7 @@ class BiliHelperApp(ctk.CTk):
         self.quality_lbl = ctk.CTkLabel(
             opts_card,
             text="",
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            font=ctk.CTkFont(family=UI_FONT, size=12),
             text_color=TEXT_MUTED,
         )
         self.quality_lbl.grid(row=1, column=0, sticky="w", padx=(14, 10), pady=(0, 8))
@@ -1800,7 +1875,7 @@ class BiliHelperApp(ctk.CTk):
             height=30,
             selected_color=BILI_PINK,
             selected_hover_color=BILI_PINK_HOVER,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=12, weight="bold"),
         )
         self.quality_seg.grid(row=1, column=1, columnspan=2, sticky="ew", padx=(0, 14), pady=(0, 8))
 
@@ -1816,7 +1891,7 @@ class BiliHelperApp(ctk.CTk):
             text="",
             variable=self.subtitles_var,
             progress_color=BILI_PINK,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            font=ctk.CTkFont(family=UI_FONT, size=12),
             command=self._save_current_settings,
         )
         self.subs_switch.grid(row=0, column=0, sticky="w", pady=(0, 6))
@@ -1827,7 +1902,7 @@ class BiliHelperApp(ctk.CTk):
             text="",
             variable=self.compat_var,
             progress_color=BILI_PINK,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            font=ctk.CTkFont(family=UI_FONT, size=12),
             command=self._save_current_settings,
         )
         self.compat_switch.grid(row=0, column=1, sticky="w", pady=(0, 6))
@@ -1838,7 +1913,7 @@ class BiliHelperApp(ctk.CTk):
             text="",
             variable=self.playlist_var,
             progress_color=BILI_PINK,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            font=ctk.CTkFont(family=UI_FONT, size=12),
             command=self._on_playlist_toggle,
         )
         self.playlist_switch.grid(row=1, column=0, sticky="w", pady=(0, 6))
@@ -1854,7 +1929,7 @@ class BiliHelperApp(ctk.CTk):
             progress_color=BILI_BLUE,
             switch_width=34,
             switch_height=18,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            font=ctk.CTkFont(family=UI_FONT, size=12),
             command=self._save_current_settings,
         )
         self.cover_switch.pack(side="left", padx=(0, 12))
@@ -1867,7 +1942,7 @@ class BiliHelperApp(ctk.CTk):
             progress_color=BILI_BLUE,
             switch_width=34,
             switch_height=18,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            font=ctk.CTkFont(family=UI_FONT, size=12),
             command=self._save_current_settings,
         )
         self.danmaku_switch.pack(side="left")
@@ -1878,7 +1953,7 @@ class BiliHelperApp(ctk.CTk):
         self.parts_lbl = ctk.CTkLabel(
             self.parts_row,
             text="",
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family=UI_FONT, size=11),
             text_color=TEXT_MUTED,
         )
         self.parts_lbl.grid(row=0, column=0, sticky="w", padx=(0, 8))
@@ -1890,7 +1965,7 @@ class BiliHelperApp(ctk.CTk):
             corner_radius=8,
             border_width=1,
             border_color=CARD_BORDER,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family=UI_FONT, size=11),
         )
         self.parts_entry.grid(row=0, column=1, sticky="ew")
         if self.playlist_var.get():
@@ -1900,7 +1975,7 @@ class BiliHelperApp(ctk.CTk):
         self.folder_lbl = ctk.CTkLabel(
             opts_card,
             text="",
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            font=ctk.CTkFont(family=UI_FONT, size=12),
             text_color=TEXT_MUTED,
         )
         self.folder_lbl.grid(row=4, column=0, sticky="w", padx=(14, 10), pady=(2, 12))
@@ -1914,7 +1989,7 @@ class BiliHelperApp(ctk.CTk):
             corner_radius=8,
             border_width=1,
             border_color=CARD_BORDER,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            font=ctk.CTkFont(family=UI_FONT, size=12),
         )
         self.output_entry.grid(row=4, column=1, sticky="ew", padx=(0, 8), pady=(2, 12))
 
@@ -1930,7 +2005,7 @@ class BiliHelperApp(ctk.CTk):
             fg_color=SUBTLE_BTN,
             hover_color=SUBTLE_BTN_HOVER,
             text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            font=ctk.CTkFont(family=UI_FONT, size=12),
             command=self._browse_output,
         )
         self.browse_btn.pack(side="left", padx=(0, 6))
@@ -1944,7 +2019,7 @@ class BiliHelperApp(ctk.CTk):
             fg_color=SUBTLE_BTN,
             hover_color=SUBTLE_BTN_HOVER,
             text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            font=ctk.CTkFont(family=UI_FONT, size=12),
             command=self._open_output_folder,
         )
         self.open_folder_btn.pack(side="left")
@@ -1972,7 +2047,7 @@ class BiliHelperApp(ctk.CTk):
             corner_radius=10,
             fg_color=BILI_PINK,
             hover_color=BILI_PINK_HOVER,
-            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=14, weight="bold"),
             command=self._start_download,
         )
         self.download_btn.grid(row=0, column=0, sticky="ew", padx=(0, 8))
@@ -1986,7 +2061,7 @@ class BiliHelperApp(ctk.CTk):
             fg_color=SUBTLE_BTN,
             hover_color=DANGER_HOVER,
             text_color=TEXT_MUTED,
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=13, weight="bold"),
             state="disabled",
             command=self._cancel_download,
         )
@@ -1999,7 +2074,7 @@ class BiliHelperApp(ctk.CTk):
         self.status_lbl = ctk.CTkLabel(
             status_row,
             text="",
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            font=ctk.CTkFont(family=UI_FONT, size=12),
             text_color=TEXT_MUTED,
             anchor="w",
         )
@@ -2014,7 +2089,7 @@ class BiliHelperApp(ctk.CTk):
             fg_color="transparent",
             hover_color=SUBTLE_BTN,
             text_color=TEXT_MUTED,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family=UI_FONT, size=11),
             command=self._toggle_logs,
         )
         self.toggle_logs_btn.grid(row=0, column=1, sticky="e")
@@ -2034,7 +2109,7 @@ class BiliHelperApp(ctk.CTk):
             corner_radius=8,
             border_width=1,
             border_color=CARD_BORDER,
-            font=ctk.CTkFont(family="Consolas", size=11),
+            font=ctk.CTkFont(family=MONO_FONT, size=11),
             state="disabled",
             wrap="word",
         )
@@ -2203,7 +2278,7 @@ class BiliHelperApp(ctk.CTk):
             now = time.time()
             # 1. Check clipboard for newly copied Bilibili links
             if self.watch_popup_var.get() and now >= self._suppress_clip_until:
-                clip = win32_get_clipboard_text() or ""
+                clip = get_clipboard_text() or ""
                 if clip and clip != self._last_clipboard:
                     self._last_clipboard = clip
                     bili_urls = [u for u in extract_urls(clip) if is_bilibili_url(u)]
@@ -2211,28 +2286,45 @@ class BiliHelperApp(ctk.CTk):
                     if bili_urls and not main_focused:
                         self.floating_popup.show_clipboard(bili_urls[0])
 
-            # 2. Check if user is watching a Bilibili video in Chrome/Edge/Firefox
+            # 2. Check if user is watching a Bilibili video in browser (Win32 on Windows, AppleScript on macOS)
             if self.watch_popup_var.get() and not self.is_running:
-                info = win32_get_foreground_bili_info()
-                if info:
-                    hwnd, video_title, is_fullscreen = info
-                    if is_fullscreen:
+                if sys.platform == "win32":
+                    info = win32_get_foreground_bili_info()
+                    if info:
+                        hwnd, video_title, is_fullscreen = info
+                        if is_fullscreen:
+                            if self.floating_popup.winfo_viewable() and self.floating_popup.mode == "watching":
+                                self.floating_popup.withdraw()
+                        elif video_title != self.snoozed_browser_title:
+                            if (
+                                not self.floating_popup.winfo_viewable()
+                                or (self.floating_popup.mode == "watching" and self.floating_popup.current_title != video_title)
+                                or self.floating_popup.mode == "mini"
+                            ):
+                                self.floating_popup.show_watching(hwnd, video_title)
+                    else:
                         if self.floating_popup.winfo_viewable() and self.floating_popup.mode == "watching":
-                            self.floating_popup.withdraw()
-                    elif video_title != self.snoozed_browser_title:
-                        if (
-                            not self.floating_popup.winfo_viewable()
-                            or (self.floating_popup.mode == "watching" and self.floating_popup.current_title != video_title)
-                            or self.floating_popup.mode == "mini"
-                        ):
-                            self.floating_popup.show_watching(hwnd, video_title)
-                else:
-                    # Hide auto-watching popup when user switches away from Bilibili (keep mini/clipboard)
-                    if self.floating_popup.winfo_viewable() and self.floating_popup.mode == "watching":
-                        if self._in_mini_mode:
-                            self.floating_popup.show_mini()
-                        else:
-                            self.floating_popup.withdraw()
+                            if self._in_mini_mode:
+                                self.floating_popup.show_mini()
+                            else:
+                                self.floating_popup.withdraw()
+                elif sys.platform == "darwin":
+                    mac_info = macos_get_foreground_bili_info()
+                    if mac_info:
+                        video_title, video_url = mac_info
+                        if video_title != self.snoozed_browser_title:
+                            if (
+                                not self.floating_popup.winfo_viewable()
+                                or (self.floating_popup.mode == "watching" and self.floating_popup.current_title != video_title)
+                                or self.floating_popup.mode == "mini"
+                            ):
+                                self.floating_popup.show_watching(0, video_title, direct_url=video_url)
+                    else:
+                        if self.floating_popup.winfo_viewable() and self.floating_popup.mode == "watching":
+                            if self._in_mini_mode:
+                                self.floating_popup.show_mini()
+                            else:
+                                self.floating_popup.withdraw()
         except Exception:
             pass
         self.after(750, self._poll_watch_mode)
@@ -2330,7 +2422,7 @@ class BiliHelperApp(ctk.CTk):
         self.preview_frame.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 12))
 
     def _paste_url(self) -> None:
-        clip = win32_get_clipboard_text()
+        clip = get_clipboard_text()
         if clip is None:
             try:
                 clip = self.clipboard_get()
@@ -2710,12 +2802,20 @@ class BiliHelperApp(ctk.CTk):
         self.after(100, self._poll_queue)
 
     def start_background_services(self) -> None:
-        """Start System Tray icon & single-instance IPC listener (skipped in --self-test)."""
-        self._start_tray_icon()
+        """Start System Tray (Windows), Dock reopen (macOS), and single-instance IPC listener."""
+        if sys.platform == "darwin":
+            try:
+                self.createcommand("tk::mac::ReopenApplication", self.restore_main_window)
+                self.createcommand("tk::mac::Quit", lambda: self._quit_completely(force=False))
+            except Exception:
+                pass
+            self.bind_all("<Command-q>", lambda _e: self._quit_completely(force=False))
+        else:
+            self._start_tray_icon()
         self._start_ipc_listener()
 
     def _start_tray_icon(self) -> None:
-        if pystray is None or self._tray_icon is not None:
+        if sys.platform != "win32" or pystray is None or self._tray_icon is not None:
             return
         try:
             menu = pystray.Menu(
@@ -2849,17 +2949,27 @@ def _send_ipc_command(cmd: str) -> bool:
 
 
 def _acquire_single_instance_mutex():
-    """Return mutex handle if this is the primary instance, or None if already running."""
-    if sys.platform != "win32":
-        return True
+    """Return lock handle if this is the primary instance, or None if already running."""
+    if sys.platform == "win32":
+        try:
+            ERROR_ALREADY_EXISTS = 183
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.CreateMutexW(None, False, "Local\\BilibiliStudyVideoHelper_SingleInstance")
+            if handle and kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+                kernel32.CloseHandle(handle)
+                return None
+            return handle
+        except Exception:
+            return True
     try:
-        ERROR_ALREADY_EXISTS = 183
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.CreateMutexW(None, False, "Local\\BilibiliStudyVideoHelper_SingleInstance")
-        if handle and kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
-            kernel32.CloseHandle(handle)
-            return None
-        return handle
+        import fcntl  # type: ignore
+
+        lock_path = get_user_data_dir() / "instance.lock"
+        fp = open(lock_path, "w", encoding="utf-8")
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fp
+    except BlockingIOError:
+        return None
     except Exception:
         return True
 
